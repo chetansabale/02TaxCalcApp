@@ -10,6 +10,8 @@ import {
 
 
 export interface TaxState {
+  grossAnnualIncome: number; // Annual gross income used for calculations (optional)
+  preferredRegime: 'old' | 'new' | 'either';
   ageCategory: AgeCategory;
   monthlyTakeHome: number;
   otherIncome: number;
@@ -39,6 +41,13 @@ export interface TaxState {
   charitableDonations: number;
 }
 
+export interface AuthState {
+  token: string | null;
+  user: { id: number; name: string; email: string; paid: boolean } | null;
+  isLoggedIn: boolean;
+  paymentStatus: { paid: boolean; reference: string | null };
+}
+
 export interface TaxContextType {
   state: TaxState;
   currentStep: number; // -10: Sandbox, 0: Landing, 1-8: Wizard, 9: Result
@@ -50,9 +59,22 @@ export interface TaxContextType {
   oldRegimeTax: TaxResult;
   savings: number;
   recommendedRegime: 'old' | 'new';
+  hasPaidAccess: boolean;
+  paymentReference: string;
+  verifyPaymentReference: (reference: string) => boolean;
+  // Auth
+  auth: AuthState;
+  apiUrl: string;
+  login: (email: string, password: string) => Promise<boolean>;
+  signup: (name: string, email: string, password: string) => Promise<boolean>;
+  logout: () => void;
+  verifyPaymentBackend: (reference: string) => Promise<boolean>;
+  fetchPaymentStatus: () => Promise<void>;
 }
 
 const initialTaxState: TaxState = {
+  grossAnnualIncome: 0,
+  preferredRegime: 'either',
   ageCategory: 'below60',
   monthlyTakeHome: 0,
   otherIncome: 0,
@@ -87,8 +109,113 @@ const TaxContext = createContext<TaxContextType | undefined>(undefined);
 export const TaxProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [state, setState] = useState<TaxState>(initialTaxState);
   const [currentStep, setCurrentStep] = useState<number>(0);
+  const [hasPaidAccess, setHasPaidAccess] = useState<boolean>(false);
+  const [paymentReference, setPaymentReference] = useState<string>('');
+  const [auth, setAuth] = useState<AuthState>({
+    token: typeof window !== 'undefined' ? localStorage.getItem('authToken') || null : null,
+    user: typeof window !== 'undefined' ? JSON.parse(localStorage.getItem('authUser') || 'null') : null,
+    isLoggedIn: typeof window !== 'undefined' ? !!localStorage.getItem('authToken') : false,
+    paymentStatus: { paid: false, reference: null },
+  });
+
+  const apiUrl = 'http://localhost:4000';
+
+  const login = async (email: string, password: string): Promise<boolean> => {
+    try {
+      const res = await fetch(`${apiUrl}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      localStorage.setItem('authToken', data.token);
+      localStorage.setItem('authUser', JSON.stringify(data.user));
+      setAuth({
+        token: data.token,
+        user: data.user,
+        isLoggedIn: true,
+        paymentStatus: { paid: data.user.paid, reference: null },
+      });
+      return true;
+    } catch (e) {
+      console.error('Login error:', e);
+      return false;
+    }
+  };
+
+  const signup = async (name: string, email: string, password: string): Promise<boolean> => {
+    try {
+      const res = await fetch(`${apiUrl}/api/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, email, password }),
+      });
+      return res.ok;
+    } catch (e) {
+      console.error('Signup error:', e);
+      return false;
+    }
+  };
+
+  const logout = () => {
+    localStorage.removeItem('authToken');
+    localStorage.removeItem('authUser');
+    setAuth({ token: null, user: null, isLoggedIn: false, paymentStatus: { paid: false, reference: null } });
+    setState(initialTaxState);
+    setCurrentStep(0);
+  };
+
+  const verifyPaymentBackend = async (reference: string): Promise<boolean> => {
+    if (!auth.token) return false;
+    try {
+      const res = await fetch(`${apiUrl}/api/payment/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${auth.token}`,
+        },
+        body: JSON.stringify({ reference }),
+      });
+      if (!res.ok) return false;
+      setAuth((prev) => ({ ...prev, paymentStatus: { paid: true, reference } }));
+      setHasPaidAccess(true);
+      setPaymentReference(reference);
+      return true;
+    } catch (e) {
+      console.error('Payment verify error:', e);
+      return false;
+    }
+  };
+
+  const fetchPaymentStatus = async () => {
+    if (!auth.token) return;
+    try {
+      const res = await fetch(`${apiUrl}/api/payment/status`, {
+        method: 'GET',
+        headers: { 'Authorization': `Bearer ${auth.token}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setAuth((prev) => ({ ...prev, paymentStatus: { paid: data.paid, reference: data.reference } }));
+      setHasPaidAccess(data.paid);
+    } catch (e) {
+      console.error('Payment status error:', e);
+    }
+  };
+  
   const updateState = (updates: Partial<TaxState>) => {
     setState((prev) => ({ ...prev, ...updates }));
+  };
+
+  const verifyPaymentReference = (reference: string): boolean => {
+    const cleaned = reference.replace(/\D/g, '');
+    if (/^[0-9]{10}$/.test(cleaned)) {
+      setHasPaidAccess(true);
+      setPaymentReference(cleaned);
+      return true;
+    }
+    return false;
   };
 
   const resetState = () => {
@@ -96,8 +223,10 @@ export const TaxProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setCurrentStep(0);
   };
 
-  // Derived state
-  const annualGross = (state.monthlyTakeHome * 12) + state.otherIncome;
+  // Derived state: prefer explicit grossAnnualIncome when provided, otherwise compute from monthlyTakeHome + otherIncome
+  const annualGross = state.grossAnnualIncome && state.grossAnnualIncome > 0
+    ? state.grossAnnualIncome
+    : (state.monthlyTakeHome * 12) + state.otherIncome;
   
   const deductionsInput: TaxDeductionsInput = {
     basicSalary: state.basicSalary,
@@ -138,6 +267,16 @@ export const TaxProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         oldRegimeTax,
         savings,
         recommendedRegime,
+        hasPaidAccess,
+        paymentReference,
+        verifyPaymentReference,
+        auth,
+        apiUrl,
+        login,
+        signup,
+        logout,
+        verifyPaymentBackend,
+        fetchPaymentStatus,
       }}
     >
       {children}
